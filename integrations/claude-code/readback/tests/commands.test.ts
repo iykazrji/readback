@@ -8,10 +8,12 @@ const posts: { method?: string; contentType?: string }[] = []
 
 // Each hook stands for the engine beneath the mod: a call on `$` is answered `{ value }`.
 // `app` answers the Readback app's HTTP endpoints; undefined means "not running".
+// `session.id` answers `sessionId.current`, so a test can change it the way /clear does.
 function engine(
   on: Parameters<Parameters<typeof test>[1]>[1],
   messages: { role: 'user' | 'assistant'; text: string }[],
   app: ((path: string, body: any) => object | undefined) | undefined,
+  sessionId = { current: 'sess-123' },
 ) {
   const calls: Call[] = []
   const runs: (readonly string[])[] = []
@@ -20,7 +22,7 @@ function engine(
     return { value: { command: e.name } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'sess-123' }))
+  on('session.id', () => ({ value: sessionId.current }))
   on('session.messages', () => ({ value: messages.map(m => ({ ...m, toolUses: [] })) }))
   on('clock.sleep', () => ({ value: undefined }))
   on('process.run', (_, e) => {
@@ -56,6 +58,23 @@ test('/readback:speak on sets this session on, explicitly', async ($, on) => {
   const { text } = await $.command.run({ command: 'readback:speak', args: 'on' })
   expect(calls.at(-1)).toEqual({ url: '/command', body: { command: 'speak', tool: 'claude', session: 'sess-123', enabled: true } })
   expect(text).toBe('answer to speak')
+})
+
+// /clear starts a new session without a new session.start, so the commands must ask for the id
+// each time. (Found 2026-11-26: after /clear, "speak on" switched on the old session and the next
+// reply was kept, not read.)
+test('after /clear, /readback:speak and /readback:read act on the new session', async ($, on) => {
+  const sessionId = { current: 'sess-before-clear' }
+  const { calls } = engine(on, [{ role: 'assistant', text: 'Done.' }], running, sessionId)
+  await start($)
+  sessionId.current = 'sess-after-clear'
+  await $.command.run({ command: 'readback:speak', args: 'on' })
+  expect(calls.at(-1)).toEqual({ url: '/command', body: { command: 'speak', tool: 'claude', session: 'sess-after-clear', enabled: true } })
+  await $.command.run({ command: 'readback:read', args: '' })
+  expect(calls.at(-1)).toEqual({
+    url: '/command',
+    body: { command: 'read', tool: 'claude', session: 'sess-after-clear', text: 'Done.', cwd: '/Users/me/project' },
+  })
 })
 
 test('/readback:speak with no argument reads the state and never sets it', async ($, on) => {
