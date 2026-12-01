@@ -1,6 +1,6 @@
 {
   "name": "readback",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Read replies aloud per session: /readback:speak on|off, /readback:read for the last reply now, and a Stop band while one plays.",
   "types": "./types/index.d.ts"
 }
