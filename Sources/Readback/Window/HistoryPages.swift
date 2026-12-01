@@ -18,15 +18,22 @@ struct HomePage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Home, top to bottom: what's reading now and what's next, the read-every-reply switches,
-    /// recent sessions, and setup at a glance. One column (owner's pick), one 24 pt gap between
-    /// sections, laid out as the home-plates mockup the owner signed off on 2026-11-25. Turning
-    /// reading off, and saying it's off, is the sidebar's Reading card, on every page (owner,
-    /// 2026-11-27).
+    /// setup at a glance, and recent sessions. One column (owner's pick), one 24 pt gap between
+    /// sections, laid out as the home-plates mockup the owner signed off on 2026-11-25. Setup sits
+    /// above Sessions (owner, 2026-11-30): the session list has no cap, so with many sessions
+    /// running at once Setup, where a voice or tool that needs the person shows up, was a long
+    /// scroll down. Turning reading off, and saying it's off, is the sidebar's Reading card, on
+    /// every page (owner, 2026-11-27).
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.xl) {
                 NowCard(app: app, reader: reader, replies: replies)
                 EveryReplyRow(prefs: prefs)
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    sectionHeader("Setup") { EmptyView() }
+                    SetupChips(prefs: prefs, runtime: runtime, downloads: app.downloads, connections: connections,
+                               openConnections: openConnections, openVoices: openVoices)
+                }
                 VStack(alignment: .leading, spacing: Spacing.s) {
                     sectionHeader("Sessions") {
                         Button(action: seeAll) {
@@ -49,11 +56,6 @@ struct HomePage: View {
                         SessionsList(app: app, sessions: SessionSummary.sessions(from: replies.all), reader: reader,
                                      openSession: openSession)
                     }
-                }
-                VStack(alignment: .leading, spacing: Spacing.s) {
-                    sectionHeader("Setup") { EmptyView() }
-                    SetupChips(prefs: prefs, runtime: runtime, downloads: app.downloads, connections: connections,
-                               openConnections: openConnections, openVoices: openVoices)
                 }
             }
             .padding(.horizontal, PageMetrics.inset)
