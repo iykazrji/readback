@@ -213,7 +213,7 @@ private final class LoweringRig: @unchecked Sendable {
             return false
         }
         self.me = me
-        if let reason = watch.mayStart(micUser: HAL.otherApps(excluding: me).micUser) {
+        if let reason = watch.mayStart(micUser: HAL.otherApps(excluding: me).micUser, now: ProcessInfo.processInfo.systemUptime) {
             Log.info("lower other sounds: \(Self.describe(reason)), so other sounds are left alone")
             return false
         }

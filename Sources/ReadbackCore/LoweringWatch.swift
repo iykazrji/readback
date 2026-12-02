@@ -60,6 +60,13 @@ public struct LoweringWatch: Equatable, Sendable {
     /// Long enough for a new tap to start. Chosen while hardening lowering on 2026-12-02.
     public static let silenceLimit: TimeInterval = 2
 
+    /// After a silent tap it doesn't try again for this long. Without the permission every tap
+    /// is silent (checked on the Studio, 2026-12-02: the tap mutes every app and hands back
+    /// zeros), and trying on every reply would cut the other apps out for a couple of seconds
+    /// each time. A tap that went silent for another reason gets another go after this.
+    /// Chosen while hardening lowering on 2026-12-02.
+    public static let silentBackoff: TimeInterval = 300
+
     /// The output it's built on, while it's running.
     public private(set) var output: Output?
     /// When the recent rebuilds happened (uptime seconds). Kept across readings, so a headset
@@ -67,14 +74,18 @@ public struct LoweringWatch: Equatable, Sendable {
     private var rebuilds: [TimeInterval] = []
     /// Since when the tap has handed back only silence while other apps played.
     private var silentSince: TimeInterval?
+    /// When it last gave up on a silent tap.
+    private var silentGaveUpAt: TimeInterval?
 
     public init() {}
 
-    /// Whether lowering may start. An app using the mic is most often a call, and tapping it
-    /// breaks its echo cancellation, so the other person hears an echo. Chosen by the owner on
-    /// 2026-12-02: while any app uses the mic, Readback doesn't lower at all.
-    public func mayStart(micUser: String?) -> Reason? {
-        micUser.map { .micInUse($0) }
+    /// Whether lowering may start, nil when it may. An app using the mic is most often a call,
+    /// and tapping it breaks its echo cancellation, so the other person hears an echo. Chosen
+    /// by the owner on 2026-12-02: while any app uses the mic, Readback doesn't lower at all.
+    public func mayStart(micUser: String?, now: TimeInterval) -> Reason? {
+        if let micUser { return .micInUse(micUser) }
+        if let silentGaveUpAt, now - silentGaveUpAt < Self.silentBackoff { return .silentTap }
+        return nil
     }
 
     /// It's running on this output now.
@@ -104,13 +115,15 @@ public struct LoweringWatch: Equatable, Sendable {
     /// tap since the last look, and whether any other app says it's playing.
     public mutating func checked(micUser: String?, tapHeardSound: Bool, othersPlaying: Bool, now: TimeInterval) -> Step {
         guard output != nil else { return .stay }
-        if let reason = mayStart(micUser: micUser) { return .giveUp(reason) }
+        if let micUser { return .giveUp(.micInUse(micUser)) }
         guard !tapHeardSound, othersPlaying else {
             silentSince = nil
             return .stay
         }
         let since = silentSince ?? now
         silentSince = since
-        return now - since >= Self.silenceLimit ? .giveUp(.silentTap) : .stay
+        guard now - since >= Self.silenceLimit else { return .stay }
+        silentGaveUpAt = now
+        return .giveUp(.silentTap)
     }
 }

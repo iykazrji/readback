@@ -107,8 +107,8 @@ import Testing
     /// person on a call hears an echo. Chosen by the owner on 2026-12-02: don't lower at all.
     @Test func itDoesntStartWhileAnAppUsesTheMic() {
         let watch = LoweringWatch()
-        #expect(watch.mayStart(micUser: "com.apple.FaceTime") == .micInUse("com.apple.FaceTime"))
-        #expect(watch.mayStart(micUser: nil) == nil)
+        #expect(watch.mayStart(micUser: "com.apple.FaceTime", now: 0) == .micInUse("com.apple.FaceTime"))
+        #expect(watch.mayStart(micUser: nil, now: 0) == nil)
     }
 
     @Test func aCallStartingMidReadingLetsGo() {
@@ -145,6 +145,28 @@ import Testing
         #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: limit + 0.1) == .stay)
         #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit - 0.1) == .stay)
         #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit + 0.2) == .giveUp(.silentTap))
+    }
+
+    /// Without the permission every tap is silent (checked on the Studio, 2026-12-02: the tap
+    /// mutes every app and hands back zeros). So after a silent tap it waits before trying
+    /// again, or every reply would cut the other apps out for a couple of seconds.
+    @Test func afterASilentTapItWaitsBeforeTryingAgain() {
+        var watch = running()
+        _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 100)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 100 + LoweringWatch.silenceLimit) == .giveUp(.silentTap))
+        watch.stopped()
+        let gaveUp = 100 + LoweringWatch.silenceLimit
+        #expect(watch.mayStart(micUser: nil, now: gaveUp + 1) == .silentTap)
+        #expect(watch.mayStart(micUser: nil, now: gaveUp + LoweringWatch.silentBackoff - 1) == .silentTap)
+        #expect(watch.mayStart(micUser: nil, now: gaveUp + LoweringWatch.silentBackoff) == nil)
+    }
+
+    /// Other reasons to let go don't hold the next reading back.
+    @Test func otherGiveUpsDontWait() {
+        var watch = running()
+        #expect(watch.checked(micUser: "us.zoom.xos", tapHeardSound: true, othersPlaying: true, now: 0) == .giveUp(.micInUse("us.zoom.xos")))
+        watch.stopped()
+        #expect(watch.mayStart(micUser: nil, now: 1) == nil)
     }
 
     /// A rebuild starts the silence count fresh: the new tap gets its own moment to start.
