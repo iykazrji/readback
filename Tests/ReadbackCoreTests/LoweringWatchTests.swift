@@ -139,12 +139,25 @@ import Testing
     /// Any sound through the tap starts the count again: a quiet gap in a song isn't a dead tap.
     @Test func soundThroughTheTapResetsTheCount() {
         var watch = running()
-        let limit = LoweringWatch.silenceLimit
         _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 0)
-        #expect(watch.checked(micUser: nil, tapHeardSound: true, othersPlaying: true, now: limit - 0.1) == .stay)
-        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: limit + 0.1) == .stay)
-        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit - 0.1) == .stay)
-        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit + 0.2) == .giveUp(.silentTap))
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 1) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: true, othersPlaying: true, now: 1.5) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2.5) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 3) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 3.6) == .giveUp(.silentTap))
+    }
+
+    /// Short sounds with gaps between them (on the Studio, a sound played over and over took
+    /// 7 s to give up when every gap started the count again): the silent time adds up across
+    /// the gaps, and the gaps themselves don't count.
+    @Test func silenceAddsUpAcrossGapsInThePlaying() {
+        var watch = running()
+        _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 0)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 1) == .stay)
+        for second in 2...4 {
+            #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: false, now: TimeInterval(second)) == .stay)
+        }
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 5) == .giveUp(.silentTap))
     }
 
     /// Without the permission every tap is silent (checked on the Studio, 2026-12-02: the tap

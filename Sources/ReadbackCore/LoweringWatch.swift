@@ -72,8 +72,11 @@ public struct LoweringWatch: Equatable, Sendable {
     /// When the recent rebuilds happened (uptime seconds). Kept across readings, so a headset
     /// still flapping at the next reply doesn't get a fresh run of clicks.
     private var rebuilds: [TimeInterval] = []
-    /// Since when the tap has handed back only silence while other apps played.
-    private var silentSince: TimeInterval?
+    /// How long the tap has handed back only silence while other apps said they played, added
+    /// up across gaps in their playing, since the tap last brought any sound.
+    private var silentWhilePlaying: TimeInterval = 0
+    /// When the last regular look was.
+    private var lastLook: TimeInterval?
     /// When it last gave up on a silent tap.
     private var silentGaveUpAt: TimeInterval?
 
@@ -91,13 +94,15 @@ public struct LoweringWatch: Equatable, Sendable {
     /// It's running on this output now.
     public mutating func built(on output: Output) {
         self.output = output
-        silentSince = nil
+        silentWhilePlaying = 0
+        lastLook = nil
     }
 
     /// It's taken down (let go, gave up, or a rebuild failed).
     public mutating func stopped() {
         output = nil
-        silentSince = nil
+        silentWhilePlaying = 0
+        lastLook = nil
     }
 
     /// The default output may have changed; `current` is what it is now, nil when there's none.
@@ -116,13 +121,15 @@ public struct LoweringWatch: Equatable, Sendable {
     public mutating func checked(micUser: String?, tapHeardSound: Bool, othersPlaying: Bool, now: TimeInterval) -> Step {
         guard output != nil else { return .stay }
         if let micUser { return .giveUp(.micInUse(micUser)) }
-        guard !tapHeardSound, othersPlaying else {
-            silentSince = nil
+        let sinceLastLook = lastLook.map { max(0, now - $0) } ?? 0
+        lastLook = now
+        if tapHeardSound {
+            silentWhilePlaying = 0
             return .stay
         }
-        let since = silentSince ?? now
-        silentSince = since
-        guard now - since >= Self.silenceLimit else { return .stay }
+        guard othersPlaying else { return .stay }
+        silentWhilePlaying += sinceLastLook
+        guard silentWhilePlaying >= Self.silenceLimit else { return .stay }
         silentGaveUpAt = now
         return .giveUp(.silentTap)
     }
