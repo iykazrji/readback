@@ -14,9 +14,14 @@ import Synchronization
 /// permission, which macOS asks for the first time one starts; that's why the switch asks for
 /// it as it's turned on. Nothing is recorded or kept: the audio only passes through.
 ///
-/// It fails quiet in the safe direction: if anything is missing (Readback's own process, the
-/// output device, a format it can read), nothing is lowered. If Readback dies while lowered,
-/// the tap stops being read and `.mutedWhenTapped` lets every app play normally again.
+/// (iOS's `AVAudioSession` `.duckOthers`, what Expo uses, is unavailable on macOS; checked
+/// 2026-12-02. The only other ducking on the Mac is voice processing, which opens the mic.)
+///
+/// It fails open, in the safe direction: if anything is missing (Readback's own process, the
+/// output device, a format it can read), or lowering could hurt (an app is using the mic, the
+/// tap hands back only silence), nothing is lowered. `LoweringWatch` makes those calls. The
+/// tap only mutes the other apps while Readback reads it, so if Readback dies the apps play
+/// normally again.
 ///
 /// This side keeps the timing (take over, lower, give back, let go). Setting up and taking
 /// down happen in `LoweringRig`, off the main thread: every one of those calls waits on
@@ -28,7 +33,7 @@ final class OtherAudioLowerer {
     private let rig: LoweringRig
     private var letGo: DispatchWorkItem?
     /// Started and not let go yet. The rig may still be setting up, and it says when it stops
-    /// by itself (a failed start, or an output that keeps changing).
+    /// by itself (a failed start, or `LoweringWatch` giving up).
     private var up = false
     /// Which start the rig's "stopped by itself" is about, so a late one can't end a newer start.
     private var generation = 0
@@ -42,8 +47,10 @@ final class OtherAudioLowerer {
 
     /// After a reading the sound comes back up through the tap, and the tap stays this long
     /// before it goes. Taking over is the moment that clicks (macOS cuts the apps' own output),
-    /// so a run of replies takes over once, not once per reply. Chosen by the owner on 2026-11-25.
-    static let linger: TimeInterval = 60
+    /// so replies close together take over once. While the tap is up, AirPods won't hand off to
+    /// another device and the Mac won't idle-sleep, so it isn't kept long. Chosen by the owner:
+    /// 60 s on 2026-11-25, shortened to 15 s on 2026-12-02 for those two.
+    static let linger: TimeInterval = 15
 
     /// Starts the tap with the sound at full volume, so the cut happens now, under the cue
     /// sound while a reading prepares, and not when the voice starts.
@@ -129,16 +136,17 @@ final class OtherAudioLowerer {
     }
 }
 
-/// The real-time side: the gain it's heading for and where it is, shared with the audio
-/// thread without locks.
+/// The real-time side, shared with the audio thread without locks: the gain it's heading for,
+/// where it is, and a count of the buffers that brought any sound through the tap.
 private final class LoweringGain: Sendable {
     let target = Atomic<UInt32>(Float(1).bitPattern)
     let current = Atomic<UInt32>(Float(0).bitPattern)
+    let heard = Atomic<UInt64>(0)
     func setTarget(_ value: Float) { target.store(value.bitPattern, ordering: .relaxed) }
 }
 
 /// The tap, the aggregate device and its playback. Everything here runs on `queue` and nowhere
-/// else, including the "default output changed" notices, so a slow coreaudiod holds up only
+/// else, including the output notices and the regular look, so a slow coreaudiod holds up only
 /// this queue.
 private final class LoweringRig: @unchecked Sendable {
     /// Called on `queue` with the start's generation when the rig stops without being asked.
@@ -149,11 +157,16 @@ private final class LoweringRig: @unchecked Sendable {
     private let gain: LoweringGain
 
     // Touched only on `queue`.
+    private var me = AudioObjectID(kAudioObjectUnknown)
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    private var outputListener: AudioObjectPropertyListenerBlock?
-    private var follower = OutputFollower()
+    private var outputDevice = AudioDeviceID(kAudioObjectUnknown)
+    private var defaultListener: AudioObjectPropertyListenerBlock?
+    private var rateListener: AudioObjectPropertyListenerBlock?
+    private var look: DispatchSourceTimer?
+    private var heardAtLastLook: UInt64 = 0
+    private var watch = LoweringWatch()
     private var checkPending = false
     private var generation = 0
     private var running: Bool { procID != nil }
@@ -162,6 +175,9 @@ private final class LoweringRig: @unchecked Sendable {
     /// second), so it waits this long after the first and looks once. Chosen while fixing the
     /// rebuild loop on 2026-12-02.
     private static let settle: TimeInterval = 0.5
+    /// How often it looks for an app on the mic and for a tap that only hands back silence.
+    /// Each look asks coreaudiod about every audio app, so not more often than this.
+    private static let lookEvery: TimeInterval = 1
 
     init(gain: LoweringGain) { self.gain = gain }
 
@@ -196,6 +212,11 @@ private final class LoweringRig: @unchecked Sendable {
             Log.error("lower other sounds: Readback's own audio process wasn't found, so nothing is lowered")
             return false
         }
+        self.me = me
+        if let reason = watch.mayStart(micUser: HAL.otherApps(excluding: me).micUser) {
+            Log.info("lower other sounds: \(Self.describe(reason)), so other sounds are left alone")
+            return false
+        }
         guard let output = HAL.defaultOutputDevice(), let outputUID = HAL.uid(of: output) else {
             Log.error("lower other sounds: no output device")
             return false
@@ -221,6 +242,12 @@ private final class LoweringRig: @unchecked Sendable {
             return false
         }
 
+        // Drift compensation resamples the tap against the output's clock. On a Bluetooth or
+        // virtual output it adds or drops a sample about every 0.7 s, a rhythmic crackle
+        // (found by FineTune, commit 638175d), so it's off there.
+        let transport = HAL.transportType(of: output)
+        let compensateDrift = ![kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                                kAudioDeviceTransportTypeVirtual].contains(transport)
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Readback lowers other sounds",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -231,7 +258,7 @@ private final class LoweringRig: @unchecked Sendable {
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
             kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString,
-                                               kAudioSubTapDriftCompensationKey: true]],
+                                               kAudioSubTapDriftCompensationKey: compensateDrift]],
         ]
         var newAggregate = AudioObjectID(kAudioObjectUnknown)
         status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &newAggregate)
@@ -268,17 +295,21 @@ private final class LoweringRig: @unchecked Sendable {
         tapID = newTap
         aggregateID = newAggregate
         procID = newProc
-        follower.built(on: outputUID)
-        watchOutputDevice()
+        outputDevice = output
+        watch.built(on: LoweringWatch.Output(uid: outputUID, sampleRate: HAL.sampleRate(of: output)))
+        watchOutput()
+        startLooking()
         Log.info("lowering other sounds")
         return true
     }
 
+    /// Stop, then the IO proc, the aggregate device and the tap, in that order.
     private func tearDown() {
         dispatchPrecondition(condition: .onQueue(queue))
-        follower.stopped()
+        watch.stopped()
         guard running || tapID != kAudioObjectUnknown else { return }
-        unwatchOutputDevice()
+        stopLooking()
+        unwatchOutput()
         if let procID {
             AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -288,30 +319,59 @@ private final class LoweringRig: @unchecked Sendable {
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
+        outputDevice = AudioDeviceID(kAudioObjectUnknown)
         gain.current.store(Float(0).bitPattern, ordering: .relaxed)
         Log.info("other sounds back to normal")
     }
 
-    // MARK: Following the output
+    private func giveUp(_ reason: LoweringWatch.Reason) {
+        Log.error("lower other sounds: \(Self.describe(reason)), so other sounds go back to normal for now")
+        tearDown()
+        stoppedByItself?(generation)
+    }
 
-    /// Headphones plugged in, or a different output picked: rebuild on the new device, heading
-    /// for the same level, or the lowered sound would keep going to the old one. Only a real
-    /// change rebuilds (`OutputFollower`): building and taking down the private device makes
-    /// macOS send this notice too, for the same device, and rebuilding on that fed itself.
-    private func watchOutputDevice() {
-        guard outputListener == nil else { return }
-        var address = HAL.address(kAudioHardwarePropertyDefaultOutputDevice)
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.outputMayHaveChanged() }
-        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, listener) == noErr {
-            outputListener = listener
+    private static func describe(_ reason: LoweringWatch.Reason) -> String {
+        switch reason {
+        case .outputKeepsChanging:
+            return "the output keeps changing (more than \(LoweringWatch.maxRebuilds) times in \(Int(LoweringWatch.window)) s)"
+        case .noOutput: return "there's no output device"
+        case .micInUse(let app): return "\(app) is using the microphone"
+        case .silentTap: return "the tap brought no sound for \(Int(LoweringWatch.silenceLimit)) s while other apps played (is the System Audio Recording permission on?)"
         }
     }
 
-    private func unwatchOutputDevice() {
-        guard let outputListener else { return }
-        var address = HAL.address(kAudioHardwarePropertyDefaultOutputDevice)
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, outputListener)
-        self.outputListener = nil
+    // MARK: Following the output
+
+    /// Headphones plugged in, a different output picked, or the output changing its rate (a
+    /// headset moving between music and call mode): rebuild on it, heading for the same level,
+    /// or the lowered sound would keep going to the old one. Only a real change rebuilds
+    /// (`LoweringWatch`): building and taking down the private device makes macOS send the
+    /// default-output notice too, for the same device, and rebuilding on that fed itself.
+    private func watchOutput() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        if defaultListener == nil {
+            var address = HAL.address(kAudioHardwarePropertyDefaultOutputDevice)
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.outputMayHaveChanged() }
+            if AudioObjectAddPropertyListenerBlock(system, &address, queue, listener) == noErr { defaultListener = listener }
+        }
+        if rateListener == nil {
+            var address = HAL.address(kAudioDevicePropertyNominalSampleRate)
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.outputMayHaveChanged() }
+            if AudioObjectAddPropertyListenerBlock(outputDevice, &address, queue, listener) == noErr { rateListener = listener }
+        }
+    }
+
+    private func unwatchOutput() {
+        if let defaultListener {
+            var address = HAL.address(kAudioHardwarePropertyDefaultOutputDevice)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, defaultListener)
+            self.defaultListener = nil
+        }
+        if let rateListener {
+            var address = HAL.address(kAudioDevicePropertyNominalSampleRate)
+            AudioObjectRemovePropertyListenerBlock(outputDevice, &address, queue, rateListener)
+            self.rateListener = nil
+        }
     }
 
     private func outputMayHaveChanged() {
@@ -323,28 +383,56 @@ private final class LoweringRig: @unchecked Sendable {
     private func checkOutput() {
         checkPending = false
         guard running else { return }
-        let current = HAL.defaultOutputDevice().flatMap(HAL.uid(of:))
-        switch follower.outputChanged(to: current, now: ProcessInfo.processInfo.systemUptime) {
+        let current = HAL.defaultOutputDevice().flatMap { device in
+            HAL.uid(of: device).map { LoweringWatch.Output(uid: $0, sampleRate: HAL.sampleRate(of: device)) }
+        }
+        switch watch.outputChanged(to: current, now: ProcessInfo.processInfo.systemUptime) {
         case .stay:
             return
         case .rebuild:
             Log.info("lower other sounds: the output changed; moving to it")
             tearDown()
             if !build() { stoppedByItself?(generation) }
-        case .giveUp:
-            if current == nil {
-                Log.error("lower other sounds: no output device now, so other sounds go back to normal")
-            } else {
-                Log.error("lower other sounds: the output keeps changing (more than \(OutputFollower.maxRebuilds) times in \(Int(OutputFollower.window)) s), so other sounds go back to normal for this reading")
-            }
-            tearDown()
-            stoppedByItself?(generation)
+        case .giveUp(let reason):
+            giveUp(reason)
+        }
+    }
+
+    // MARK: The regular look
+
+    private func startLooking() {
+        stopLooking()
+        heardAtLastLook = gain.heard.load(ordering: .relaxed)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.lookEvery, repeating: Self.lookEvery)
+        timer.setEventHandler { [weak self] in self?.lookAround() }
+        timer.resume()
+        look = timer
+    }
+
+    private func stopLooking() {
+        look?.cancel()
+        look = nil
+    }
+
+    /// An app on the mic (a call starting mid-reading), or a tap handing back only silence
+    /// while other apps play: let go.
+    private func lookAround() {
+        guard running else { return }
+        let heard = gain.heard.load(ordering: .relaxed)
+        let tapHeardSound = heard != heardAtLastLook
+        heardAtLastLook = heard
+        let others = HAL.otherApps(excluding: me)
+        switch watch.checked(micUser: others.micUser, tapHeardSound: tapHeardSound, othersPlaying: others.playing,
+                             now: ProcessInfo.processInfo.systemUptime) {
+        case .stay, .rebuild: return
+        case .giveUp(let reason): giveUp(reason)
         }
     }
 
     /// The audio callback. Core Audio calls it on its own real-time thread. It eases from the
     /// shared gain toward the target, quickly below the lowered level (fading in from silence
-    /// or out to it) and slowly above it.
+    /// or out to it) and slowly above it, and counts the buffers that brought any sound.
     private static func playback(gain: LoweringGain, coefficient: Float, edgeCoefficient: Float) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
@@ -356,8 +444,13 @@ private final class LoweringRig: @unchecked Sendable {
             }
             let channels = max(1, Int(tapBuffer.mNumberChannels))
             let frames = Int(tapBuffer.mDataByteSize) / (channels * MemoryLayout<Float>.size)
+            let samples = data.assumingMemoryBound(to: Float.self)
+            for i in 0..<(frames * channels) where samples[i] != 0 {
+                gain.heard.add(1, ordering: .relaxed)
+                break
+            }
             var current = Float(bitPattern: gain.current.load(ordering: .relaxed))
-            DuckingMix.render(tap: data.assumingMemoryBound(to: Float.self), tapChannels: channels, tapFrames: frames,
+            DuckingMix.render(tap: samples, tapChannels: channels, tapFrames: frames,
                               into: outputs, target: Float(bitPattern: gain.target.load(ordering: .relaxed)),
                               current: &current, coefficient: coefficient, edgeCoefficient: edgeCoefficient)
             gain.current.store(current.bitPattern, ordering: .relaxed)
@@ -382,6 +475,51 @@ private enum HAL {
         return status == noErr && object != kAudioObjectUnknown ? object : nil
     }
 
+    /// Every other app that uses audio: the first one using the microphone (its bundle id, or
+    /// its pid when it has none), and whether any of them is playing.
+    static func otherApps(excluding me: AudioObjectID) -> (micUser: String?, playing: Bool) {
+        var address = address(kAudioHardwarePropertyProcessObjectList)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return (nil, false) }
+        var objects = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr else { return (nil, false) }
+        var micUser: String?
+        var playing = false
+        for object in objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size) where object != me {
+            if micUser == nil, flag(object, kAudioProcessPropertyIsRunningInput) {
+                micUser = bundleID(of: object) ?? "pid \(pid(of: object))"
+            }
+            if !playing, flag(object, kAudioProcessPropertyIsRunningOutput) { playing = true }
+            if micUser != nil, playing { break }
+        }
+        return (micUser, playing)
+    }
+
+    private static func flag(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Bool {
+        var address = address(selector)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr && value != 0
+    }
+
+    private static func bundleID(of object: AudioObjectID) -> String? {
+        var address = address(kAudioProcessPropertyBundleID)
+        var id: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &id) == noErr, let id else { return nil }
+        let value = id.takeRetainedValue() as String
+        return value.isEmpty ? nil : value
+    }
+
+    private static func pid(of object: AudioObjectID) -> pid_t {
+        var address = address(kAudioProcessPropertyPID)
+        var pid: pid_t = -1
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        _ = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &pid)
+        return pid
+    }
+
     static func defaultOutputDevice() -> AudioDeviceID? {
         var address = address(kAudioHardwarePropertyDefaultOutputDevice)
         var device = AudioDeviceID(kAudioObjectUnknown)
@@ -396,6 +534,13 @@ private enum HAL {
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &uid) == noErr, let uid else { return nil }
         return uid.takeRetainedValue() as String
+    }
+
+    static func transportType(of device: AudioDeviceID) -> UInt32 {
+        var address = address(kAudioDevicePropertyTransportType)
+        var type: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &type) == noErr ? type : 0
     }
 
     static func tapFormat(_ tap: AudioObjectID) -> AudioStreamBasicDescription? {

@@ -1,0 +1,157 @@
+import Foundation
+import Testing
+@testable import ReadbackCore
+
+/// What "Lower other sounds" does while it runs: follow a real output change, ignore a repeat
+/// of the same one, give up on an output that keeps changing, and let go whenever lowering
+/// could hurt (a call on the mic, a tap that only hands back silence).
+@Suite struct LoweringWatchTests {
+    private let speaker = LoweringWatch.Output(uid: "speaker", sampleRate: 48_000)
+    private let headphones = LoweringWatch.Output(uid: "headphones", sampleRate: 48_000)
+
+    private func running(on output: LoweringWatch.Output? = nil) -> LoweringWatch {
+        var watch = LoweringWatch()
+        watch.built(on: output ?? speaker)
+        return watch
+    }
+
+    // MARK: Following the output
+
+    /// The loop from 2026-11-27 and 2026-12-02: building on a device makes coreaudiod pick the
+    /// same default again and say so. That notice must not rebuild.
+    @Test func theSameOutputAgainStays() {
+        var watch = running()
+        for second in 0..<100 {
+            #expect(watch.outputChanged(to: speaker, now: TimeInterval(second)) == .stay)
+        }
+    }
+
+    @Test func aRealChangeRebuildsAndIsFollowedFromThere() {
+        var watch = running()
+        #expect(watch.outputChanged(to: headphones, now: 0) == .rebuild)
+        watch.built(on: headphones)
+        #expect(watch.outputChanged(to: headphones, now: 1) == .stay)
+        #expect(watch.outputChanged(to: speaker, now: 2) == .rebuild)
+    }
+
+    /// A Bluetooth headset going from music to call mode keeps its UID and changes its rate;
+    /// the aggregate device can't follow that, so it's rebuilt.
+    @Test func aSampleRateChangeOnTheSameDeviceRebuilds() {
+        let music = LoweringWatch.Output(uid: "headset", sampleRate: 48_000)
+        let call = LoweringWatch.Output(uid: "headset", sampleRate: 16_000)
+        var watch = running(on: music)
+        #expect(watch.outputChanged(to: call, now: 0) == .rebuild)
+    }
+
+    /// A rebuild that hasn't been recorded yet (it failed) still counts toward the limit.
+    @Test func anOutputThatKeepsFlappingGivesUp() {
+        var watch = running()
+        var output = speaker
+        for i in 0..<LoweringWatch.maxRebuilds {
+            output = output == speaker ? headphones : speaker
+            #expect(watch.outputChanged(to: output, now: TimeInterval(i)) == .rebuild)
+            watch.built(on: output)
+        }
+        output = output == speaker ? headphones : speaker
+        #expect(watch.outputChanged(to: output, now: TimeInterval(LoweringWatch.maxRebuilds)) == .giveUp(.outputKeepsChanging))
+    }
+
+    /// Rebuilds spread out past the window don't add up: plugging headphones in and out over
+    /// an afternoon follows every time.
+    @Test func rebuildsOutsideTheWindowDontCount() {
+        var watch = running()
+        var output = speaker
+        for i in 0..<(LoweringWatch.maxRebuilds * 3) {
+            output = output == speaker ? headphones : speaker
+            let now = TimeInterval(i) * (LoweringWatch.window + 1)
+            #expect(watch.outputChanged(to: output, now: now) == .rebuild)
+            watch.built(on: output)
+        }
+    }
+
+    /// The limit carries across readings, so a headset that's still flapping at the next reply
+    /// doesn't get a fresh run of clicks.
+    @Test func theLimitCarriesAcrossReadings() {
+        var watch = running()
+        var output = speaker
+        for i in 0..<LoweringWatch.maxRebuilds {
+            output = output == speaker ? headphones : speaker
+            _ = watch.outputChanged(to: output, now: TimeInterval(i))
+            watch.built(on: output)
+        }
+        watch.stopped()
+        watch.built(on: output)
+        let other = output == speaker ? headphones : speaker
+        #expect(watch.outputChanged(to: other, now: TimeInterval(LoweringWatch.maxRebuilds)) == .giveUp(.outputKeepsChanging))
+    }
+
+    /// No output to read: let the sound go back to normal rather than hold it through a tap
+    /// that may have nowhere to play.
+    @Test func noOutputGivesUp() {
+        var watch = running()
+        #expect(watch.outputChanged(to: nil, now: 0) == .giveUp(.noOutput))
+    }
+
+    /// A notice that arrives after the tap went (it was already queued) does nothing.
+    @Test func aNoticeAfterStoppingStays() {
+        var watch = running()
+        watch.stopped()
+        #expect(watch.outputChanged(to: headphones, now: 0) == .stay)
+        #expect(watch.outputChanged(to: nil, now: 0) == .stay)
+        #expect(watch.checked(micUser: "us.zoom.xos", tapHeardSound: false, othersPlaying: true, now: 9) == .stay)
+    }
+
+    // MARK: Calls and dictation
+
+    /// Tapping an app that's also using the mic breaks its echo cancellation, so the other
+    /// person on a call hears an echo. Chosen by the owner on 2026-12-02: don't lower at all.
+    @Test func itDoesntStartWhileAnAppUsesTheMic() {
+        let watch = LoweringWatch()
+        #expect(watch.mayStart(micUser: "com.apple.FaceTime") == .micInUse("com.apple.FaceTime"))
+        #expect(watch.mayStart(micUser: nil) == nil)
+    }
+
+    @Test func aCallStartingMidReadingLetsGo() {
+        var watch = running()
+        #expect(watch.checked(micUser: nil, tapHeardSound: true, othersPlaying: true, now: 0) == .stay)
+        #expect(watch.checked(micUser: "us.zoom.xos", tapHeardSound: true, othersPlaying: true, now: 1) == .giveUp(.micInUse("us.zoom.xos")))
+    }
+
+    // MARK: A tap that only hands back silence
+
+    /// The tap is created even when the permission is missing, then mutes the other apps and
+    /// hands back nothing. Let go rather than leave everything silent.
+    @Test func silenceWhileOthersPlayGivesUpAfterTheLimit() {
+        var watch = running()
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 10) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 10 + LoweringWatch.silenceLimit / 2) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 10 + LoweringWatch.silenceLimit) == .giveUp(.silentTap))
+    }
+
+    /// Silence with nobody playing is just a quiet Mac.
+    @Test func silenceWithNobodyPlayingStays() {
+        var watch = running()
+        for second in 0..<20 {
+            #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: false, now: TimeInterval(second)) == .stay)
+        }
+    }
+
+    /// Any sound through the tap starts the count again: a quiet gap in a song isn't a dead tap.
+    @Test func soundThroughTheTapResetsTheCount() {
+        var watch = running()
+        let limit = LoweringWatch.silenceLimit
+        _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 0)
+        #expect(watch.checked(micUser: nil, tapHeardSound: true, othersPlaying: true, now: limit - 0.1) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: limit + 0.1) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit - 0.1) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2 * limit + 0.2) == .giveUp(.silentTap))
+    }
+
+    /// A rebuild starts the silence count fresh: the new tap gets its own moment to start.
+    @Test func aRebuildStartsTheSilenceCountAgain() {
+        var watch = running()
+        _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 0)
+        watch.built(on: headphones)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: LoweringWatch.silenceLimit) == .stay)
+    }
+}
