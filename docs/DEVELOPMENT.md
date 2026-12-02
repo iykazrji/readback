@@ -60,9 +60,11 @@ The JSON editor keeps every key, its order, numbers and escapes as they were, an
 
 ## Signing
 
-The build is ad-hoc signed. Without a Developer ID certificate it can't be notarized, so a downloaded copy needs System Settings → Privacy & Security → Open Anyway once. On first launch the app clears the download flag from its own bundle so the hooks can run its CLI.
+`build-app.sh` signs with the certificate named in `SIGN_IDENTITY`, or in a gitignored `.signing-identity` file at the repo root (a name or SHA-1 from `security find-identity -v -p codesigning`). Without either it signs ad hoc and says so. Release builds should always use the certificate.
 
-An ad-hoc signature changes with every build, and macOS ties the audio-capture permission ("lower other sounds") to it. After an update the app asks for that permission once more: silently when the grant still holds, with macOS's prompt when it doesn't.
+macOS ties the audio-capture permission ("lower other sounds") to the signature. A certificate signature stays the same from build to build, so the permission carries over an update. An ad-hoc signature is a hash of the exact bytes and changes with every build, so the person has to grant it again. After an update the app asks for the permission once: silently when the grant still holds, with macOS's prompt when it doesn't.
+
+The certificate is an Apple Development one, not Developer ID, so the build still can't be notarized. A downloaded copy needs System Settings → Privacy & Security → Open Anyway once. On first launch the app clears the download flag from its own bundle so the hooks can run its CLI.
 
 ## Releasing
 

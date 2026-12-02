@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds build/Readback.app (release, ad-hoc signed) and build/Readback.zip.
+# Builds build/Readback.app (release, signed with SIGN_IDENTITY or ad hoc) and build/Readback.zip.
 #
 # Inside the app:
 #   Contents/MacOS/Readback                 the menu bar app
@@ -82,9 +82,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # Sign the helpers we built, then the app. uv keeps its own signature from Astral.
-codesign --force --sign - "$APP/Contents/Helpers/readback"
-codesign --force --sign - "$APP/Contents/MacOS/Readback"
-codesign --force --sign - "$APP"
+#
+# macOS keeps the "lower other sounds" permission against the app's signature. An ad-hoc
+# signature is only a hash of the exact bytes, so every build looks like a new app and the
+# person has to grant it again after each update. A certificate makes the signature "this
+# bundle id from this developer", which stays the same from build to build. Chosen by the
+# owner on 2026-12-02: sign with their Apple developer account.
+#
+# The identity comes from SIGN_IDENTITY or a gitignored .signing-identity file (a certificate
+# name or its SHA-1 from `security find-identity -v -p codesigning`), so the public repo
+# doesn't carry anyone's name. Without one it signs ad hoc, as before.
+SIGN_IDENTITY="${SIGN_IDENTITY:-$(cat .signing-identity 2>/dev/null || true)}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "signing ad hoc: the lower-other-sounds permission won't carry over to the next build" >&2
+fi
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Helpers/readback"
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/Readback"
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
 # The zip unpacks to a Readback folder: the app and the README for whoever gets it.
