@@ -78,8 +78,11 @@ final class OtherAudioLowerer {
 
     /// The switch went off: other sound comes back and the tap goes now, after only the short
     /// fade that keeps it from clicking. The linger is for a run of replies, not for this.
+    /// Back to full first, here: if the rig's queue is busy, the other apps are at full volume
+    /// through the tap until it can take it down, not still lowered.
     func release() {
         guard up else { return }
+        gain.setTarget(1)
         scheduleLetGo(after: 0)
     }
 
