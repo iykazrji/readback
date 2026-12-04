@@ -92,9 +92,20 @@ PLIST
 # The identity comes from SIGN_IDENTITY or a gitignored .signing-identity file (a certificate
 # name or its SHA-1 from `security find-identity -v -p codesigning`), so the public repo
 # doesn't carry anyone's name. Without one it signs ad hoc, as before.
-SIGN_IDENTITY="${SIGN_IDENTITY:-$(cat .signing-identity 2>/dev/null || true)}"
+# REQUIRE_SIGNING=1 (the release steps use it) refuses to fall back to ad hoc: a release can't
+# be changed once it's published.
+if [ -z "${SIGN_IDENTITY:-}" ] && [ -e .signing-identity ]; then
+  SIGN_IDENTITY="$(head -n 1 .signing-identity)" || { echo "couldn't read .signing-identity" >&2; exit 1; }
+fi
+SIGN_IDENTITY="$(printf '%s' "${SIGN_IDENTITY:-}" | tr -d '\r')"
+SIGN_IDENTITY="${SIGN_IDENTITY#"${SIGN_IDENTITY%%[![:space:]]*}"}"
+SIGN_IDENTITY="${SIGN_IDENTITY%"${SIGN_IDENTITY##*[![:space:]]}"}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 if [ "$SIGN_IDENTITY" = "-" ]; then
+  if [ "${REQUIRE_SIGNING:-0}" = 1 ]; then
+    echo "REQUIRE_SIGNING=1 but there's no identity: set SIGN_IDENTITY or write .signing-identity" >&2
+    exit 1
+  fi
   echo "signing ad hoc: the lower-other-sounds permission won't carry over to the next build" >&2
 fi
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Helpers/readback"
