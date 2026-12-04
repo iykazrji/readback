@@ -43,11 +43,27 @@ import Testing
         #expect(watch.outputChanged(to: call, now: 0) == .rebuild)
     }
 
-    /// A rebuild that hasn't been recorded yet (it failed) still counts toward the limit.
     @Test func anOutputThatKeepsFlappingGivesUp() {
         var watch = running()
         var output = speaker
         for i in 0..<LoweringWatch.maxRebuilds {
+            output = output == speaker ? headphones : speaker
+            #expect(watch.outputChanged(to: output, now: TimeInterval(i)) == .rebuild)
+            watch.built(on: output)
+        }
+        output = output == speaker ? headphones : speaker
+        #expect(watch.outputChanged(to: output, now: TimeInterval(LoweringWatch.maxRebuilds)) == .giveUp(.outputKeepsChanging))
+    }
+
+    /// A rebuild that failed (taken down, never built again) still counts toward the limit
+    /// at the next reading.
+    @Test func aFailedRebuildCountsTowardTheLimit() {
+        var watch = running()
+        #expect(watch.outputChanged(to: headphones, now: 0) == .rebuild)
+        watch.stopped()
+        watch.built(on: headphones)
+        var output = headphones
+        for i in 1..<LoweringWatch.maxRebuilds {
             output = output == speaker ? headphones : speaker
             #expect(watch.outputChanged(to: output, now: TimeInterval(i)) == .rebuild)
             watch.built(on: output)
@@ -186,7 +202,10 @@ import Testing
     @Test func aRebuildStartsTheSilenceCountAgain() {
         var watch = running()
         _ = watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 0)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 1.5) == .stay)
         watch.built(on: headphones)
-        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: LoweringWatch.silenceLimit) == .stay)
+        // Without the reset, 1.5 s carried over plus 1 s here would give up.
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 2) == .stay)
+        #expect(watch.checked(micUser: nil, tapHeardSound: false, othersPlaying: true, now: 3) == .stay)
     }
 }
