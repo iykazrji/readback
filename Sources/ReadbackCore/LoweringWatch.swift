@@ -89,12 +89,13 @@ public struct LoweringWatch: Equatable, Sendable {
     /// Whether lowering may start, nil when it may. An app using the mic is most often a call,
     /// and tapping it breaks its echo cancellation, so the other person hears an echo. Chosen
     /// by the owner on 2026-12-02: while any app uses the mic, Readback doesn't lower at all.
-    public func mayStart(micUser: String?, now: TimeInterval) -> Reason? {
+    /// `rebuilding`: the build of a rebuild `outputChanged` already approved, which has its slot.
+    public func mayStart(micUser: String?, now: TimeInterval, rebuilding: Bool = false) -> Reason? {
         if let micUser { return .micInUse(micUser) }
         if let silentGaveUpAt, now - silentGaveUpAt < Self.silentBackoff { return .silentTap }
         // The cap used up: a fresh tap would only give up at the next change, after muting the
         // apps meanwhile.
-        if rebuilds.filter({ now - $0 < Self.window }).count >= Self.maxRebuilds { return .outputKeepsChanging }
+        if !rebuilding, rebuilds.filter({ now - $0 < Self.window }).count >= Self.maxRebuilds { return .outputKeepsChanging }
         return nil
     }
 

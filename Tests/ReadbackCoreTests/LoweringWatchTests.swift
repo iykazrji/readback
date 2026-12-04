@@ -128,6 +128,22 @@ import Testing
         #expect(watch.mayStart(micUser: nil, now: LoweringWatch.window) == nil)
     }
 
+    /// The cap is for fresh starts. A rebuild the watch already approved (the third) isn't then
+    /// refused when the rig builds it (found by the Codex review, round 3).
+    @Test func anApprovedRebuildIsntRefusedByTheCap() {
+        var watch = running()
+        var output = speaker
+        for i in 0..<LoweringWatch.maxRebuilds {
+            output = output == speaker ? headphones : speaker
+            #expect(watch.outputChanged(to: output, now: TimeInterval(i)) == .rebuild)
+            watch.stopped()
+            #expect(watch.mayStart(micUser: nil, now: TimeInterval(i), rebuilding: true) == nil)
+            watch.built(on: output)
+        }
+        #expect(watch.mayStart(micUser: nil, now: 5) == .outputKeepsChanging)
+        #expect(watch.mayStart(micUser: "us.zoom.xos", now: 5, rebuilding: true) == .micInUse("us.zoom.xos"))
+    }
+
     /// No output to read: let the sound go back to normal rather than hold it through a tap
     /// that may have nowhere to play.
     @Test func noOutputGivesUp() {

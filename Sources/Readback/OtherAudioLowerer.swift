@@ -204,7 +204,7 @@ private final class LoweringRig: @unchecked Sendable {
             gain.leaving.store(false, ordering: .relaxed)
             generation = wish
             guard !running else { return }
-            if !build() { stoppedByItself?(wish) }
+            if !build() { reportStopped(wish) }
         } else {
             guard running || tapID != kAudioObjectUnknown else { return }
             gain.leaving.store(true, ordering: .relaxed)
@@ -234,7 +234,7 @@ private final class LoweringRig: @unchecked Sendable {
 
     // MARK: Setting up and taking down
 
-    private func build() -> Bool {
+    private func build(rebuilding: Bool = false) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let me = HAL.processObject(pid: getpid()) else {
             Log.error("lower other sounds: Readback's own audio process wasn't found, so nothing is lowered")
@@ -246,7 +246,7 @@ private final class LoweringRig: @unchecked Sendable {
             Log.error("lower other sounds: couldn't tell which apps use the microphone, so other sounds are left alone")
             return false
         }
-        if let reason = watch.mayStart(micUser: others.micUser, now: ProcessInfo.processInfo.systemUptime) {
+        if let reason = watch.mayStart(micUser: others.micUser, now: ProcessInfo.processInfo.systemUptime, rebuilding: rebuilding) {
             Log.info("lower other sounds: \(Self.describe(reason)), so other sounds are left alone")
             return false
         }
@@ -388,6 +388,16 @@ private final class LoweringRig: @unchecked Sendable {
     private func giveUp(_ reason: LoweringWatch.Reason) {
         Log.error("lower other sounds: \(Self.describe(reason)), so other sounds go back to normal for now")
         tearDown()
+        reportStopped(generation)
+    }
+
+    /// The rig stopped by itself (a failed build, or a give-up). The wish for that generation is
+    /// turned off first, atomically, so a reconcile still queued for it can't build it again
+    /// after the main actor has marked it stopped (found by the Codex review, round 3). A newer
+    /// wish is left alone, and then there's nothing to report: the newer start is in charge.
+    private func reportStopped(_ generation: Int) {
+        guard generation > 0,
+              wish.compareExchange(expected: generation, desired: -generation, ordering: .relaxed).exchanged else { return }
         stoppedByItself?(generation)
     }
 
@@ -455,7 +465,7 @@ private final class LoweringRig: @unchecked Sendable {
             tearDown()
             // Let go while this waited on the queue: don't start a new tap.
             guard wanted else { return }
-            if !build() { stoppedByItself?(generation) }
+            if !build(rebuilding: true) { reportStopped(generation) }
         case .giveUp(let reason):
             giveUp(reason)
         }
@@ -560,15 +570,21 @@ private enum HAL {
         var objects = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr else { return nil }
         var micUser: String?
+        var micUnknown = false
         var playing = false
         for object in objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size) where object != me {
             if micUser == nil {
-                guard let onMic = flag(object, kAudioProcessPropertyIsRunningInput) else { return nil }
-                if onMic { micUser = bundleID(of: object) ?? "pid \(pid(of: object))" }
+                switch flag(object, kAudioProcessPropertyIsRunningInput) {
+                case true?: micUser = bundleID(of: object) ?? "pid \(pid(of: object))"
+                case false?: break
+                case nil: micUnknown = true
+                }
             }
             if !playing, flag(object, kAudioProcessPropertyIsRunningOutput) == true { playing = true }
             if micUser != nil, playing { break }
         }
+        // An app known to be on the mic beats one that couldn't be read.
+        if micUser == nil, micUnknown { return nil }
         return (micUser, playing)
     }
 
