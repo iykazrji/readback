@@ -60,13 +60,15 @@ The JSON editor keeps every key, its order, numbers and escapes as they were, an
 
 ## Signing
 
-The build is ad-hoc signed. Without a Developer ID certificate it can't be notarized, so a downloaded copy needs System Settings → Privacy & Security → Open Anyway once. On first launch the app clears the download flag from its own bundle so the hooks can run its CLI.
+`build-app.sh` signs with the certificate named in `SIGN_IDENTITY`, or in a gitignored `.signing-identity` file at the repo root (a name or SHA-1 from `security find-identity -v -p codesigning`). Without either it signs ad hoc and says so, unless `REQUIRE_SIGNING=1` is set, which makes it stop instead. Release builds always use the certificate.
 
-An ad-hoc signature changes with every build, and macOS ties the audio-capture permission ("lower other sounds") to it. After an update the app asks for that permission once more: silently when the grant still holds, with macOS's prompt when it doesn't.
+macOS ties the audio-capture permission ("lower other sounds") to the app's designated requirement. With the certificate that's "bundle id `local.readback`, signed by this developer certificate", which stays the same from one build to the next, so the permission carries over an update. Ad hoc, it's a hash of the exact bytes and changes with every build, so the person has to grant it again. That's also true once for the first certificate-signed update after an ad-hoc one (0.5.4 and earlier). After an update the app asks for the permission once: silently when the grant still holds, with macOS's prompt when it doesn't.
+
+The certificate is an Apple Development one, not Developer ID, so the build still can't be notarized. A downloaded copy needs System Settings → Privacy & Security → Open Anyway once. On first launch the app clears the download flag from its own bundle so the hooks can run its CLI.
 
 ## Releasing
 
-1. Bump `VERSION` in `scripts/build-app.sh` (and the mod's or the Codex plugin's version if their files changed), then run `./scripts/build-app.sh`.
+1. Bump `VERSION` in `scripts/build-app.sh` (and the mod's or the Codex plugin's version if their files changed), then run `REQUIRE_SIGNING=1 ./scripts/build-app.sh`.
 2. Make a GitHub release tagged `v<VERSION>` and upload `build/Readback.zip` as `Readback.zip`. Check for updates relies on exactly that: the tag, the asset name, GitHub's sha256 for it, and `Readback/Readback.app` inside (see AGENTS.md).
 
 Releases are immutable (turned on by the owner on 2026-11-26, for every release after v0.5.0). Once a release is published, its tag and `Readback.zip` can't be changed or deleted, so the zip has to be attached before you publish. `gh release create v<VERSION> build/Readback.zip` does that on its own: it makes a draft, uploads the zip, then publishes. In the web UI, attach the zip before clicking Publish, or save it as a draft first. If a published release turns out wrong, ship the next version; there's no fixing it in place. Tags matching `v*` are also locked by the `protect-release-tags` ruleset, so they can't be moved or deleted either.
