@@ -104,7 +104,7 @@ final class OtherAudioLowerer {
     private func start() {
         generation += 1
         up = true
-        rig.start(generation: generation)
+        rig.want(true, generation: generation)
     }
 
     private func rigStopped(_ generation: Int) {
@@ -117,13 +117,14 @@ final class OtherAudioLowerer {
     /// by themselves again from silence rather than over a jump. The fade happens on the rig's
     /// queue right before the teardown: started from here, a rig queue that's busy (waiting on
     /// coreaudiod) would leave the tap muting every app with its playback already at silence.
+    /// A reading that starts during the fade wants it again, and the rig keeps it.
     private func scheduleLetGo(after seconds: TimeInterval) {
         letGo?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.up else { return }
                 self.up = false
-                self.rig.letGo()
+                self.rig.want(false, generation: self.generation)
             }
         }
         letGo = work
@@ -177,37 +178,50 @@ private final class LoweringRig: @unchecked Sendable {
     /// Each look asks coreaudiod about every audio app, so not more often than this.
     private static let lookEvery: TimeInterval = 1
 
-    /// Whether the main actor wants it running, set the moment it decides, so a rebuild already
-    /// waiting on the queue doesn't start a new tap after it was let go.
-    private let wanted = Atomic<Bool>(false)
+    /// What the main actor wants, as one value it sets the moment it decides: the start's
+    /// generation (> 0) while it wants the tap, its negative (or 0) when it doesn't. The rig
+    /// reads it whenever it acts (before building, right before starting playback, after the
+    /// fade, after a rebuild's teardown) instead of carrying out queued commands, so a command
+    /// that waited behind coreaudiod can't act on a wish that has since changed.
+    private let wish = Atomic<Int>(0)
+    private var wanted: Bool { wish.load(ordering: .relaxed) > 0 }
+
+    /// Looks in a row that couldn't tell who's using the mic.
+    private var unknownLooks = 0
 
     init(gain: LoweringGain) { self.gain = gain }
 
-    func start(generation: Int) {
-        wanted.store(true, ordering: .relaxed)
-        queue.async {
-            self.generation = generation
-            guard !self.running else { return }
-            if !self.build() { self.stoppedByItself?(generation) }
-        }
+    func want(_ on: Bool, generation: Int) {
+        wish.store(on ? generation : -generation, ordering: .relaxed)
+        queue.async { self.reconcile() }
     }
 
-    /// Fades the playback out, then takes the tap away, both here on the queue.
-    func letGo() {
-        wanted.store(false, ordering: .relaxed)
-        queue.async {
-            if self.running {
-                self.gain.leaving.store(true, ordering: .relaxed)
-                Thread.sleep(forTimeInterval: 0.08)
+    /// Brings the rig to what's wished for now.
+    private func reconcile() {
+        let wish = self.wish.load(ordering: .relaxed)
+        if wish > 0 {
+            // Wanted again during a fade out: the fade stops and the tap stays.
+            gain.leaving.store(false, ordering: .relaxed)
+            generation = wish
+            guard !running else { return }
+            if !build() { stoppedByItself?(wish) }
+        } else {
+            guard running || tapID != kAudioObjectUnknown else { return }
+            gain.leaving.store(true, ordering: .relaxed)
+            Thread.sleep(forTimeInterval: 0.08)
+            // A reading that started during the fade wants it again: keep it, no cut.
+            if wanted {
+                gain.leaving.store(false, ordering: .relaxed)
+                return
             }
-            self.tearDown()
+            tearDown()
         }
     }
 
     /// Quitting: no fade. The main thread waits up to `seconds` here, the one place it waits on
     /// the rig at all.
     func stopAndWait(upTo seconds: TimeInterval) {
-        wanted.store(false, ordering: .relaxed)
+        wish.store(0, ordering: .relaxed)
         let done = DispatchSemaphore(value: 0)
         queue.async {
             self.tearDown()
@@ -307,6 +321,24 @@ private final class LoweringRig: @unchecked Sendable {
         }
         HAL.ignoreHardwareInputs(of: newAggregate, proc: newProc)
 
+        // The other apps are muted from the moment playback starts, so look once more right
+        // before it: still wanted, and still nobody on the mic (a call may have started while
+        // this was setting up).
+        let micNow = HAL.otherApps(excluding: me)
+        if !wanted || micNow == nil || micNow?.micUser != nil {
+            AudioDeviceDestroyIOProcID(newAggregate, newProc)
+            AudioHardwareDestroyAggregateDevice(newAggregate)
+            AudioHardwareDestroyProcessTap(newTap)
+            if !wanted {
+                Log.info("lower other sounds: let go while setting up")
+            } else if let app = micNow?.micUser {
+                Log.info("lower other sounds: \(Self.describe(.micInUse(app))), so other sounds are left alone")
+            } else {
+                Log.error("lower other sounds: couldn't tell which apps use the microphone, so other sounds are left alone")
+            }
+            return false
+        }
+
         status = AudioDeviceStart(newAggregate, newProc)
         guard status == noErr else {
             AudioDeviceDestroyIOProcID(newAggregate, newProc)
@@ -319,7 +351,8 @@ private final class LoweringRig: @unchecked Sendable {
         aggregateID = newAggregate
         procID = newProc
         outputDevice = output
-        watch.built(on: LoweringWatch.Output(uid: outputUID, sampleRate: outputRate))
+        watch.built(on: LoweringWatch.Output(uid: outputUID, sampleRate: outputRate, deviceID: output))
+        unknownLooks = 0
         watchOutput()
         // A change between reading the output above and subscribing just now sent no notice
         // this rig heard, so look once more.
@@ -412,7 +445,7 @@ private final class LoweringRig: @unchecked Sendable {
         checkPending = false
         guard running else { return }
         let current = HAL.defaultOutputDevice().flatMap { device in
-            HAL.uid(of: device).map { LoweringWatch.Output(uid: $0, sampleRate: HAL.sampleRate(of: device)) }
+            HAL.uid(of: device).map { LoweringWatch.Output(uid: $0, sampleRate: HAL.sampleRate(of: device), deviceID: device) }
         }
         switch watch.outputChanged(to: current, now: ProcessInfo.processInfo.systemUptime) {
         case .stay:
@@ -421,7 +454,7 @@ private final class LoweringRig: @unchecked Sendable {
             Log.info("lower other sounds: the output changed; moving to it")
             tearDown()
             // Let go while this waited on the queue: don't start a new tap.
-            guard wanted.load(ordering: .relaxed) else { return }
+            guard wanted else { return }
             if !build() { stoppedByItself?(generation) }
         case .giveUp(let reason):
             giveUp(reason)
@@ -451,7 +484,13 @@ private final class LoweringRig: @unchecked Sendable {
         guard running else { return }
         // The scan first, then the sound count and the time: a scan that takes a while (a busy
         // coreaudiod) mustn't count sound that arrived during it as silence.
-        guard let others = HAL.otherApps(excluding: me) else { return }
+        guard let others = HAL.otherApps(excluding: me) else {
+            // Two looks in a row that can't tell who's on the mic: treat it as a call.
+            unknownLooks += 1
+            if unknownLooks >= 2 { giveUp(.micInUse("an app (couldn't tell which)")) }
+            return
+        }
+        unknownLooks = 0
         let heard = gain.heard.load(ordering: .relaxed)
         let tapHeardSound = heard != heardAtLastLook
         heardAtLastLook = heard
@@ -509,9 +548,9 @@ private enum HAL {
     }
 
     /// Every other app that uses audio: the first one using the microphone (its bundle id, or
-    /// its pid when it has none), and whether any of them is playing. Nil when the list of apps
-    /// can't be read, which callers treat as "someone may be on a call". An app whose own flags
-    /// can't be read has usually just quit, so it's skipped.
+    /// its pid when it has none), and whether any of them is playing. Nil when it can't tell:
+    /// the list of apps, or one app's mic flag, can't be read. Callers treat that as "someone
+    /// may be on a call". (An unreadable playing flag only counts as not playing.)
     static func otherApps(excluding me: AudioObjectID) -> (micUser: String?, playing: Bool)? {
         var address = address(kAudioHardwarePropertyProcessObjectList)
         let system = AudioObjectID(kAudioObjectSystemObject)
@@ -523,20 +562,22 @@ private enum HAL {
         var micUser: String?
         var playing = false
         for object in objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size) where object != me {
-            if micUser == nil, flag(object, kAudioProcessPropertyIsRunningInput) {
-                micUser = bundleID(of: object) ?? "pid \(pid(of: object))"
+            if micUser == nil {
+                guard let onMic = flag(object, kAudioProcessPropertyIsRunningInput) else { return nil }
+                if onMic { micUser = bundleID(of: object) ?? "pid \(pid(of: object))" }
             }
-            if !playing, flag(object, kAudioProcessPropertyIsRunningOutput) { playing = true }
+            if !playing, flag(object, kAudioProcessPropertyIsRunningOutput) == true { playing = true }
             if micUser != nil, playing { break }
         }
         return (micUser, playing)
     }
 
-    private static func flag(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Bool {
+    private static func flag(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Bool? {
         var address = address(selector)
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr && value != 0
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value != 0
     }
 
     private static func bundleID(of object: AudioObjectID) -> String? {

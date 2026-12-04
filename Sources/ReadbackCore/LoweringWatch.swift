@@ -17,13 +17,17 @@ import Foundation
 /// clicks as macOS cuts the apps' own sound.
 public struct LoweringWatch: Equatable, Sendable {
     /// The output the lowering plays through. A different rate on the same device (a headset
-    /// moving between music and call mode) needs a rebuild too: the private device can't follow it.
+    /// moving between music and call mode) needs a rebuild too: the private device can't follow
+    /// it. So does the same device coming back as a new Core Audio object (a headset that
+    /// reconnected): the private device was built on the old one.
     public struct Output: Equatable, Sendable {
         public var uid: String
         public var sampleRate: Double
-        public init(uid: String, sampleRate: Double) {
+        public var deviceID: UInt32
+        public init(uid: String, sampleRate: Double, deviceID: UInt32 = 0) {
             self.uid = uid
             self.sampleRate = sampleRate
+            self.deviceID = deviceID
         }
     }
 
@@ -88,6 +92,9 @@ public struct LoweringWatch: Equatable, Sendable {
     public func mayStart(micUser: String?, now: TimeInterval) -> Reason? {
         if let micUser { return .micInUse(micUser) }
         if let silentGaveUpAt, now - silentGaveUpAt < Self.silentBackoff { return .silentTap }
+        // The cap used up: a fresh tap would only give up at the next change, after muting the
+        // apps meanwhile.
+        if rebuilds.filter({ now - $0 < Self.window }).count >= Self.maxRebuilds { return .outputKeepsChanging }
         return nil
     }
 

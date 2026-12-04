@@ -101,6 +101,33 @@ import Testing
         #expect(watch.outputChanged(to: other, now: TimeInterval(LoweringWatch.maxRebuilds)) == .giveUp(.outputKeepsChanging))
     }
 
+    /// The same headset reconnecting keeps its UID and rate but is a new Core Audio object;
+    /// the private device built on the old one is gone, so it's rebuilt.
+    @Test func theSameDeviceAsANewObjectRebuilds() {
+        let before = LoweringWatch.Output(uid: "headset", sampleRate: 48_000, deviceID: 101)
+        let after = LoweringWatch.Output(uid: "headset", sampleRate: 48_000, deviceID: 140)
+        var watch = running(on: before)
+        #expect(watch.outputChanged(to: before, now: 0) == .stay)
+        #expect(watch.outputChanged(to: after, now: 1) == .rebuild)
+    }
+
+    /// While the cap is used up, a new reading doesn't start a fresh tap only to give up at the
+    /// next change (found by the Codex review: each fresh start muted the apps for a couple of
+    /// seconds while the permission was missing and the output flapped).
+    @Test func itDoesntStartWhileTheCapIsUsedUp() {
+        var watch = running()
+        var output = speaker
+        for i in 0..<LoweringWatch.maxRebuilds {
+            output = output == speaker ? headphones : speaker
+            _ = watch.outputChanged(to: output, now: TimeInterval(i))
+            watch.built(on: output)
+        }
+        watch.stopped()
+        #expect(watch.mayStart(micUser: nil, now: 5) == .outputKeepsChanging)
+        // Once the oldest rebuild is out of the window, there's room again.
+        #expect(watch.mayStart(micUser: nil, now: LoweringWatch.window) == nil)
+    }
+
     /// No output to read: let the sound go back to normal rather than hold it through a tap
     /// that may have nowhere to play.
     @Test func noOutputGivesUp() {
